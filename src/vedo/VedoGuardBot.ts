@@ -360,6 +360,7 @@ export class VedoGuardBot {
       new SlashCommandBuilder()
         .setName("giris-cikis")
         .setDescription("Sunucuya girenleri ve çıkanları görüntüler veya log kanalını ayarlar")
+        .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
         .addSubcommand((sub) =>
           sub
             .setName("liste")
@@ -1387,12 +1388,20 @@ export class VedoGuardBot {
         const kanal = interaction.options.getChannel("kanal", true);
         this.config.joinLeaveChannelId = kanal.id;
         this.saveConfig();
+        const kalici = await VedoDatabase.saveJoinLeaveChannel(this.config.guildId, kanal.id);
+
+        const resolved = interaction.guild ? await this.resolveJoinLeaveChannel(interaction.guild) : null;
+        const yetkiDurumu = resolved
+          ? "`Hazır (Görüntüleme + Mesaj Gönderme yetkisi var)`"
+          : "`Bot bu kanalı göremiyor veya mesaj gönderemiyor!`";
 
         const setupContainer = new VedoContainerBuilder()
-          .setAccentColor(VEDO_THEME_COLORS.success)
+          .setAccentColor(resolved ? VEDO_THEME_COLORS.success : VEDO_THEME_COLORS.warning)
           .addTextDisplay(
             `### Giriş - Çıkış Kanalı Ayarlandı\n` +
             `› **Bildirim Kanalı:** <#${kanal.id}>\n` +
+            `› **Kanal Durumu:** ${yetkiDurumu}\n` +
+            `› **Kayıt:** ${kalici ? "`Kalıcı (MongoDB)`" : "`Geçici — MongoDB bağlı değil, bot yeniden başlarsa sıfırlanır`"}\n` +
             `› *Sunucuya katılan veya ayrılan tüm üyeler bu kanala bildirilecektir.*`
           )
           .addSeparator(true, 1)
@@ -1405,6 +1414,7 @@ export class VedoGuardBot {
       if (sub === "kapat") {
         this.config.joinLeaveChannelId = undefined;
         this.saveConfig();
+        await VedoDatabase.saveJoinLeaveChannel(this.config.guildId, null);
 
         const closeContainer = new VedoContainerBuilder()
           .setAccentColor(VEDO_THEME_COLORS.danger)
@@ -1645,8 +1655,8 @@ export class VedoGuardBot {
       }
 
       if (this.config.joinLeaveChannelId) {
-        const channel = member.guild.channels.cache.get(this.config.joinLeaveChannelId);
-        if (channel && "send" in channel) {
+        const channel = await this.resolveJoinLeaveChannel(member.guild);
+        if (channel) {
           const joinContainer = new VedoContainerBuilder()
             .setAccentColor(VEDO_THEME_COLORS.success)
             .addTextDisplay(
@@ -1659,7 +1669,9 @@ export class VedoGuardBot {
             .addSeparator(true, 1)
             .setFooter("Made by Noz");
 
-          await (channel as TextChannel).send(joinContainer.toReply()).catch(() => {});
+          await channel.send(joinContainer.toReply()).catch((err) => {
+            console.error("[VedoGuard] Giriş bildirimi gönderilemedi:", err?.code || "", err?.message || err);
+          });
         }
       }
     });
@@ -1679,20 +1691,22 @@ export class VedoGuardBot {
       }
 
       if (this.config.joinLeaveChannelId) {
-        const channel = member.guild.channels.cache.get(this.config.joinLeaveChannelId);
-        if (channel && "send" in channel) {
+        const channel = await this.resolveJoinLeaveChannel(member.guild);
+        if (channel) {
           const leaveContainer = new VedoContainerBuilder()
             .setAccentColor(VEDO_THEME_COLORS.danger)
             .addTextDisplay(
               `### Bir Üye Ayrıldı\n` +
-              `› **Kullanıcı:** <@${member.id}> (\`${member.user.tag}\`)\n` +
+              `› **Kullanıcı:** <@${member.id}> (\`${member.user?.tag || member.id}\`)\n` +
               `› **Ayrılma Zamanı:** <t:${Math.floor(Date.now() / 1000)}:R>\n` +
               `› **Kalan Üye Sayısı:** \`${member.guild.memberCount}\``
             )
             .addSeparator(true, 1)
             .setFooter("Made by Noz");
 
-          await (channel as TextChannel).send(leaveContainer.toReply()).catch(() => {});
+          await channel.send(leaveContainer.toReply()).catch((err) => {
+            console.error("[VedoGuard] Çıkış bildirimi gönderilemedi:", err?.code || "", err?.message || err);
+          });
         }
       }
     });
@@ -1867,9 +1881,51 @@ export class VedoGuardBot {
     });
   }
 
+  public async resolveJoinLeaveChannel(guild: Guild): Promise<TextChannel | null> {
+    const channelId = this.config.joinLeaveChannelId;
+    if (!channelId) {
+      return null;
+    }
+
+    let channel: any = guild.channels.cache.get(channelId) || null;
+    if (!channel) {
+      channel = await guild.channels.fetch(channelId).catch(() => null);
+    }
+    if (!channel || !("send" in channel) || typeof channel.send !== "function") {
+      console.warn(`[VedoGuard] Giriş-çıkış kanalı bulunamadı veya metin kanalı değil: ${channelId}`);
+      return null;
+    }
+
+    const me = guild.members.me;
+    if (me && typeof channel.permissionsFor === "function") {
+      const perms = channel.permissionsFor(me);
+      if (
+        !perms ||
+        !perms.has(PermissionsBitField.Flags.ViewChannel) ||
+        !perms.has(PermissionsBitField.Flags.SendMessages)
+      ) {
+        console.warn(`[VedoGuard] Giriş-çıkış kanalında görüntüleme/mesaj gönderme yetkisi yok: ${channelId}`);
+        return null;
+      }
+    }
+
+    return channel as TextChannel;
+  }
+
+  public async loadPersistedSettings(): Promise<void> {
+    const settings = await VedoDatabase.getGuildSettings(this.config.guildId);
+    if (settings && settings.joinLeaveChannelId !== undefined) {
+      this.config.joinLeaveChannelId = settings.joinLeaveChannelId || undefined;
+      console.log(
+        `[VedoGuard] Giriş-çıkış kanalı MongoDB'den yüklendi: ${this.config.joinLeaveChannelId || "Kapalı"}`
+      );
+    }
+  }
+
   public async start(token: string, mongoUri: string): Promise<void> {
     this.token = token;
     await VedoDatabase.connect(mongoUri);
+    await this.loadPersistedSettings();
     await this.client.login(token);
   }
 }

@@ -1,7 +1,8 @@
 import fs from "fs";
 import path from "path";
-import { MessageFlags } from "discord.js";
+import { MessageFlags, PermissionsBitField } from "discord.js";
 import { VedoGuardBot, IVedoGuardConfig } from "../src/vedo/VedoGuardBot";
+import { VedoDatabase } from "../src/vedo/VedoDatabase";
 
 const createTestConfig = (overrides: Partial<IVedoGuardConfig> = {}): IVedoGuardConfig => ({
   guildId: "1574831485385572422",
@@ -134,5 +135,73 @@ describe("VedoGuardBot Owner & Offline Control Unit Tests", () => {
   it("should configure botName as Querencia Bot in config.json", () => {
     const configJson = JSON.parse(fs.readFileSync(path.join(process.cwd(), "config.json"), "utf-8"));
     expect(configJson.botName).toBe("Querencia Bot");
+  });
+
+  it("should resolve join leave channel accurately with permissions", async () => {
+    const bot = new VedoGuardBot(createTestConfig({ joinLeaveChannelId: "999888777" }));
+    createdBots.push(bot);
+
+    const mockNoPermsChannel = {
+      id: "999888777",
+      send: jest.fn(),
+      permissionsFor: jest.fn().mockReturnValue(new PermissionsBitField([]))
+    };
+
+    const mockGuildWithNoPerms: any = {
+      channels: {
+        cache: new Map([["999888777", mockNoPermsChannel]]),
+        fetch: jest.fn()
+      },
+      members: {
+        me: { id: "bot123" }
+      }
+    };
+
+    const resolvedNoPerms = await bot.resolveJoinLeaveChannel(mockGuildWithNoPerms);
+    expect(resolvedNoPerms).toBeNull();
+
+    const mockPermsChannel = {
+      id: "999888777",
+      send: jest.fn(),
+      permissionsFor: jest.fn().mockReturnValue(
+        new PermissionsBitField([
+          PermissionsBitField.Flags.ViewChannel,
+          PermissionsBitField.Flags.SendMessages
+        ])
+      )
+    };
+
+    const mockGuildWithPerms: any = {
+      channels: {
+        cache: new Map([["999888777", mockPermsChannel]]),
+        fetch: jest.fn()
+      },
+      members: {
+        me: { id: "bot123" }
+      }
+    };
+
+    const resolvedWithPerms = await bot.resolveJoinLeaveChannel(mockGuildWithPerms);
+    expect(resolvedWithPerms).toBe(mockPermsChannel);
+
+    const botNoChannel = new VedoGuardBot(createTestConfig({ joinLeaveChannelId: undefined }));
+    createdBots.push(botNoChannel);
+    const resolvedEmpty = await botNoChannel.resolveJoinLeaveChannel(mockGuildWithPerms);
+    expect(resolvedEmpty).toBeNull();
+  });
+
+  it("should load persisted join leave settings from VedoDatabase", async () => {
+    const bot = new VedoGuardBot(createTestConfig({ joinLeaveChannelId: undefined }));
+    createdBots.push(bot);
+
+    const spy = jest.spyOn(VedoDatabase, "getGuildSettings").mockResolvedValue({
+      guildId: "1574831485385572422",
+      joinLeaveChannelId: "1122334455"
+    });
+
+    await bot.loadPersistedSettings();
+    expect((bot as any).config.joinLeaveChannelId).toBe("1122334455");
+
+    spy.mockRestore();
   });
 });

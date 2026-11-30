@@ -22,8 +22,50 @@ const VedoGuardLogSchema: Schema = new Schema({
 
 export const VedoGuardLogModel: Model<IVedoGuardLog> = mongoose.model<IVedoGuardLog>("VedoGuardLog", VedoGuardLogSchema);
 
+export interface IVedoGuildSettings {
+  guildId: string;
+  joinLeaveChannelId?: string | null;
+}
+
+const VedoGuildSettingsSchema: Schema = new Schema({
+  guildId: { type: String, required: true, unique: true },
+  joinLeaveChannelId: { type: String, default: null }
+});
+
+export const VedoGuildSettingsModel: Model<any> = mongoose.model("VedoGuildSettings", VedoGuildSettingsSchema);
+
 export class VedoDatabase {
   public static isConnected: boolean = false;
+
+  public static async getGuildSettings(guildId: string): Promise<IVedoGuildSettings | null> {
+    if (!VedoDatabase.isConnected) {
+      return null;
+    }
+    try {
+      const doc = await VedoGuildSettingsModel.findOne({ guildId }).lean<IVedoGuildSettings>().exec();
+      return doc || null;
+    } catch (error) {
+      console.error("[VedoGuard] Sunucu ayarları MongoDB'den okunamadı:", error);
+      return null;
+    }
+  }
+
+  public static async saveJoinLeaveChannel(guildId: string, channelId: string | null): Promise<boolean> {
+    if (!VedoDatabase.isConnected) {
+      return false;
+    }
+    try {
+      await VedoGuildSettingsModel.findOneAndUpdate(
+        { guildId },
+        { $set: { joinLeaveChannelId: channelId } },
+        { upsert: true }
+      ).exec();
+      return true;
+    } catch (error) {
+      console.error("[VedoGuard] Giriş-çıkış kanalı MongoDB'ye kaydedilemedi:", error);
+      return false;
+    }
+  }
 
   public static async connect(uri: string): Promise<void> {
     try {

@@ -1386,6 +1386,9 @@ export class VedoGuardBot {
 
       if (sub === "ayarla") {
         const kanal = interaction.options.getChannel("kanal", true);
+        if (interaction.guildId && this.config.guildId !== interaction.guildId) {
+          this.config.guildId = interaction.guildId;
+        }
         this.config.joinLeaveChannelId = kanal.id;
         this.saveConfig();
         const kalici = await VedoDatabase.saveJoinLeaveChannel(this.config.guildId, kanal.id);
@@ -1638,12 +1641,19 @@ export class VedoGuardBot {
 
     this.client.on(Events.GuildMemberAdd, async (member) => {
       if (this.config.botOfflineMode) return;
-      if (member.guild.id !== this.config.guildId) return;
+      if (this.config.guildId && member.guild.id !== this.config.guildId) return;
+
+      const userTag = member.user?.tag || member.id;
+      const accountCreated = member.user?.createdTimestamp
+        ? Math.floor(member.user.createdTimestamp / 1000)
+        : Math.floor(Date.now() / 1000);
+
+      console.log(`[VedoGuard] Yeni üye katıldı: ${member.id} (${userTag}), Hedef Kanal: ${this.config.joinLeaveChannelId || "Tanımsız"}`);
 
       this.memberEvents.unshift({
         type: "giris",
         userId: member.id,
-        userTag: member.user.tag,
+        userTag: userTag,
         timestamp: Date.now()
       });
       if (this.memberEvents.length > 20) {
@@ -1661,9 +1671,9 @@ export class VedoGuardBot {
             .setAccentColor(VEDO_THEME_COLORS.success)
             .addTextDisplay(
               `### Yeni Üye Katıldı\n` +
-              `› **Kullanıcı:** <@${member.id}> (\`${member.user.tag}\`)\n` +
+              `› **Kullanıcı:** <@${member.id}> (\`${userTag}\`)\n` +
               `› **Katılım Zamanı:** <t:${Math.floor(Date.now() / 1000)}:R>\n` +
-              `› **Hesap Açılış:** <t:${Math.floor(member.user.createdTimestamp / 1000)}:d>\n` +
+              `› **Hesap Açılış:** <t:${accountCreated}:d>\n` +
               `› **Toplam Sunucu Üyesi:** \`${member.guild.memberCount}\``
             )
             .addSeparator(true, 1)
@@ -1678,12 +1688,15 @@ export class VedoGuardBot {
 
     this.client.on(Events.GuildMemberRemove, async (member) => {
       if (this.config.botOfflineMode) return;
-      if (member.guild.id !== this.config.guildId) return;
+      if (this.config.guildId && member.guild.id !== this.config.guildId) return;
+
+      const userTag = member.user?.tag || member.id;
+      console.log(`[VedoGuard] Üye ayrıldı: ${member.id} (${userTag}), Hedef Kanal: ${this.config.joinLeaveChannelId || "Tanımsız"}`);
 
       this.memberEvents.unshift({
         type: "cikis",
         userId: member.id,
-        userTag: member.user.tag,
+        userTag: userTag,
         timestamp: Date.now()
       });
       if (this.memberEvents.length > 20) {
@@ -1697,7 +1710,7 @@ export class VedoGuardBot {
             .setAccentColor(VEDO_THEME_COLORS.danger)
             .addTextDisplay(
               `### Bir Üye Ayrıldı\n` +
-              `› **Kullanıcı:** <@${member.id}> (\`${member.user?.tag || member.id}\`)\n` +
+              `› **Kullanıcı:** <@${member.id}> (\`${userTag}\`)\n` +
               `› **Ayrılma Zamanı:** <t:${Math.floor(Date.now() / 1000)}:R>\n` +
               `› **Kalan Üye Sayısı:** \`${member.guild.memberCount}\``
             )
@@ -1896,7 +1909,10 @@ export class VedoGuardBot {
       return null;
     }
 
-    const me = guild.members.me;
+    let me = guild.members.me;
+    if (!me && typeof guild.members.fetchMe === "function") {
+      me = await guild.members.fetchMe().catch(() => null);
+    }
     if (me && typeof channel.permissionsFor === "function") {
       const perms = channel.permissionsFor(me);
       if (

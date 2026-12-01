@@ -18,11 +18,12 @@ import {
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
-import { VedoAuditGuard } from "./VedoAuditGuard";
+import { VedoAuditGuard, IVedoRoleGuardLimit } from "./VedoAuditGuard";
 import { VedoSpamGuard } from "./VedoSpamGuard";
 import { VedoDatabase } from "./VedoDatabase";
 import { VedoVoiceManager } from "./VedoVoiceManager";
 import { VedoTicketManager } from "./VedoTicketManager";
+import { VedoRoleLimitManager } from "./VedoRoleLimitManager";
 import { VedoContainerBuilder, VEDO_THEME_COLORS } from "./VedoContainerBuilder";
 import { VedoTweetCard } from "./VedoTweetCard";
 import { VedoThemeCard } from "./VedoThemeCard";
@@ -57,6 +58,7 @@ export interface IVedoGuardConfig {
       timeoutDurationMs: number;
     };
   };
+  roleLimits?: Record<string, IVedoRoleGuardLimit>;
 }
 
 export interface IVedoMemberEvent {
@@ -70,6 +72,7 @@ export class VedoGuardBot {
   public client: Client;
   public voiceManager: VedoVoiceManager;
   public ticketManager: VedoTicketManager;
+  public roleLimitManager: VedoRoleLimitManager;
   private config: IVedoGuardConfig;
   private auditGuard: VedoAuditGuard;
   private spamGuard: VedoSpamGuard;
@@ -77,7 +80,10 @@ export class VedoGuardBot {
   private memberEvents: IVedoMemberEvent[] = [];
 
   constructor(config: IVedoGuardConfig) {
-    this.config = config;
+    this.config = {
+      ...config,
+      roleLimits: config.roleLimits ? { ...config.roleLimits } : {}
+    };
 
     this.client = new Client({
       intents: [
@@ -105,7 +111,8 @@ export class VedoGuardBot {
       this.config.whitelistedUsers,
       this.config.whitelistedRoles,
       this.config.logChannelId,
-      this.config.registeredRoleId
+      this.config.registeredRoleId,
+      this.config.roleLimits
     );
 
     this.spamGuard = new VedoSpamGuard(
@@ -123,6 +130,27 @@ export class VedoGuardBot {
       staffRoleId: this.config.staffRoleId,
       registeredRoleId: this.config.registeredRoleId,
       unregisteredRoleId: this.config.unregisteredRoleId
+    });
+
+    this.roleLimitManager = new VedoRoleLimitManager(this.client, {
+      getDefaultLimits: () => ({
+        ban: this.config.limits.ban.limit,
+        timeout: this.config.limits.timeout.limit,
+        channelDelete: this.config.limits.channelDelete.limit,
+        roleDelete: this.config.limits.roleDelete.limit,
+        windowSec: Math.max(5, Math.round(this.config.limits.ban.windowMs / 1000))
+      }),
+      getRoleLimit: (roleId: string) => this.auditGuard.getRoleLimit(roleId),
+      saveRoleLimit: async (roleId: string, limit: IVedoRoleGuardLimit) => {
+        if (!this.config.roleLimits) {
+          this.config.roleLimits = {};
+        }
+        this.config.roleLimits[roleId] = limit;
+        this.auditGuard.setRoleLimit(roleId, limit);
+        this.saveConfig();
+        return await VedoDatabase.saveRoleLimits(this.config.guildId, this.config.roleLimits);
+      },
+      getLogChannelId: () => this.config.logChannelId
     });
 
     this.registerEvents();
@@ -337,6 +365,17 @@ export class VedoGuardBot {
         ),
 
       new SlashCommandBuilder()
+        .setName("rolver")
+        .setDescription("Kullanıcıya rol verir ve role özel guard limitlerini belirler")
+        .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
+        .addRoleOption((opt) =>
+          opt.setName("rol").setDescription("Kullanıcıya verilecek rol").setRequired(true)
+        )
+        .addUserOption((opt) =>
+          opt.setName("kullanici").setDescription("Rolün verileceği kullanıcı").setRequired(true)
+        ),
+
+      new SlashCommandBuilder()
         .setName("tweet")
         .setDescription("X (Twitter) formatında görsel veya mesaj paylaşır")
         .addStringOption((opt) =>
@@ -521,11 +560,26 @@ export class VedoGuardBot {
       ]
     });
 
+    const roleLimitEntries = Object.entries(this.auditGuard.getAllRoleLimits());
+    const roleLimitLines = roleLimitEntries
+      .slice(0, 10)
+      .map(
+        ([roleId, rule]) =>
+          `› <@&${roleId}> — Ban: \`${rule.ban.limit}\` • Timeout: \`${rule.timeout.limit}\` • Kanal Silme: \`${rule.channelDelete.limit}\` • Rol Silme: \`${rule.roleDelete.limit}\` (\`${Math.round(rule.ban.windowMs / 1000)}sn\`)`
+      );
+    if (roleLimitEntries.length > 10) {
+      roleLimitLines.push(`› *...ve ${roleLimitEntries.length - 10} rol daha.*`);
+    }
+    const roleLimitsSection =
+      roleLimitLines.length > 0
+        ? `\n\n**Role Özel Guard Limitleri (${roleLimitEntries.length} Rol)**\n${roleLimitLines.join("\n")}`
+        : "";
+
     return new VedoContainerBuilder()
       .setAccentColor(VEDO_THEME_COLORS.gold)
       .setImageBuffer(cardBuffer, "vedo-limitler.png")
       .addTextDisplay(
-        `› *İhlal durumunda yetkili rolleri otomatik olarak alınır, üye rolü (${this.config.registeredRoleId ? `<@&${this.config.registeredRoleId}>` : "@Querencia"}) verilir ve denetim kaydına işlenir.*`
+        `› *İhlal durumunda yetkili rolleri otomatik olarak alınır, üye rolü (${this.config.registeredRoleId ? `<@&${this.config.registeredRoleId}>` : "@Querencia"}) verilir ve denetim kaydına işlenir.*${roleLimitsSection}`
       )
       .addSeparator(true, 1)
       .setFooter("Made by Noz");
@@ -554,7 +608,7 @@ export class VedoGuardBot {
         {
           icon: "shield",
           title: "Guard & Güvenlik",
-          description: "/guard ayarla, limitler, whitelist"
+          description: "/guard ayarla, limitler, whitelist, /rolver"
         },
         {
           icon: "mic",
@@ -580,8 +634,8 @@ export class VedoGuardBot {
       .addTextDisplay(
         `› **Mülakat & Kayıt:** \`/mulakat verilecek-rol\`, \`/mulakat alinacak-rol\`, \`/kayit kur\`, \`/kayit bilgi\`\n` +
         `› **Ticket:** \`/ticket ayarla\`, \`/ticket kur\`, \`/ticket kapat\`\n` +
-        `› **Guard & Ses:** \`/guard ayarla\`, \`/guard limitler\`, \`/guard whitelist\`, \`/ses afk\`, \`/ses-paneli\`\n` +
-        `› **Bot & Topluluk:** \`/bot durum\`, \`/bot panel\`, \`/emojiyukle\`, \`/giris-cikis\`, \`/tweet\`, \`/sil\`, \`/ping\``
+        `› **Guard & Rol Limiti:** \`/guard ayarla\`, \`/guard limitler\`, \`/guard whitelist\`, \`/rolver\`\n` +
+        `› **Ses & Topluluk:** \`/ses afk\`, \`/ses-paneli\`, \`/bot durum\`, \`/bot panel\`, \`/emojiyukle\`, \`/giris-cikis\`, \`/tweet\`, \`/sil\`, \`/ping\``
       )
       .addSeparator(true, 1)
       .setFooter("Made by Noz");
@@ -801,6 +855,11 @@ export class VedoGuardBot {
 
     if (this.config.botOfflineMode) {
       await interaction.reply(this.getOfflineNoticeContainer().toEphemeralReply());
+      return;
+    }
+
+    if (commandName === "rolver") {
+      await this.roleLimitManager.handleSlashCommand(interaction);
       return;
     }
 
@@ -1860,6 +1919,10 @@ export class VedoGuardBot {
             await this.voiceManager.handleInteraction(interaction);
             return;
           }
+          if (interaction.customId.startsWith("vedo_rolver_")) {
+            await this.roleLimitManager.handleButtonInteraction(interaction);
+            return;
+          }
         }
 
         if (interaction.isModalSubmit()) {
@@ -1869,6 +1932,10 @@ export class VedoGuardBot {
           }
           if (interaction.customId === "vedo_ticket_modal_submit") {
             await this.ticketManager.handleModalSubmit(interaction);
+            return;
+          }
+          if (interaction.customId.startsWith("vedo_rolver_limits_")) {
+            await this.roleLimitManager.handleModalSubmit(interaction);
             return;
           }
         }
@@ -1934,6 +2001,16 @@ export class VedoGuardBot {
       this.config.joinLeaveChannelId = settings.joinLeaveChannelId || undefined;
       console.log(
         `[VedoGuard] Giriş-çıkış kanalı MongoDB'den yüklendi: ${this.config.joinLeaveChannelId || "Kapalı"}`
+      );
+    }
+    if (settings?.roleLimits && typeof settings.roleLimits === "object") {
+      this.config.roleLimits = {
+        ...(this.config.roleLimits || {}),
+        ...settings.roleLimits
+      };
+      this.auditGuard.loadRoleLimits(this.config.roleLimits);
+      console.log(
+        `[VedoGuard] Role özel guard limitleri MongoDB'den yüklendi: ${Object.keys(this.config.roleLimits).length} rol`
       );
     }
   }

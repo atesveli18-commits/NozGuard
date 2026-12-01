@@ -1,6 +1,7 @@
 import mongoose, { Schema, Document, Model } from "mongoose";
 import fs from "fs";
 import path from "path";
+import type { IVedoRoleGuardLimit } from "./VedoAuditGuard";
 
 export interface IVedoGuardLog extends Document {
   executorId: string;
@@ -25,11 +26,13 @@ export const VedoGuardLogModel: Model<IVedoGuardLog> = mongoose.model<IVedoGuard
 export interface IVedoGuildSettings {
   guildId: string;
   joinLeaveChannelId?: string | null;
+  roleLimits?: Record<string, IVedoRoleGuardLimit>;
 }
 
 const VedoGuildSettingsSchema: Schema = new Schema({
   guildId: { type: String, required: true, unique: true },
-  joinLeaveChannelId: { type: String, default: null }
+  joinLeaveChannelId: { type: String, default: null },
+  roleLimits: { type: Schema.Types.Mixed, default: {} }
 });
 
 export const VedoGuildSettingsModel: Model<any> = mongoose.model("VedoGuildSettings", VedoGuildSettingsSchema);
@@ -63,6 +66,26 @@ export class VedoDatabase {
       return true;
     } catch (error) {
       console.error("[VedoGuard] Giriş-çıkış kanalı MongoDB'ye kaydedilemedi:", error);
+      return false;
+    }
+  }
+
+  public static async saveRoleLimits(
+    guildId: string,
+    roleLimits: Record<string, IVedoRoleGuardLimit>
+  ): Promise<boolean> {
+    if (!VedoDatabase.isConnected) {
+      return false;
+    }
+    try {
+      await VedoGuildSettingsModel.findOneAndUpdate(
+        { guildId },
+        { $set: { roleLimits } },
+        { upsert: true }
+      ).exec();
+      return true;
+    } catch (error) {
+      console.error("[VedoGuard] Role özel guard limitleri MongoDB'ye kaydedilemedi:", error);
       return false;
     }
   }

@@ -32,6 +32,8 @@ export interface IVedoRoleLimitCallbacks {
   getRoleLimit: (roleId: string) => IVedoRoleGuardLimit | undefined;
   saveRoleLimit: (roleId: string, limit: IVedoRoleGuardLimit) => Promise<boolean>;
   getLogChannelId: () => string;
+  isWhitelisted?: (member: GuildMember) => boolean;
+  isBotOwner?: (userId: string) => boolean;
 }
 
 export interface IVedoRoleLimitSession {
@@ -179,11 +181,14 @@ export class VedoRoleLimitManager {
     }
 
     const isOwner = actorId === guild.ownerId;
-    const isAdmin = actorMember.permissions?.has(PermissionsBitField.Flags.Administrator);
-    if (!isOwner && !isAdmin) {
+    const isBotOwner = this.callbacks.isBotOwner ? this.callbacks.isBotOwner(actorId) : false;
+    const isAdmin = actorMember.permissions?.has(PermissionsBitField.Flags.Administrator) ?? false;
+    const isWhitelisted = this.callbacks.isWhitelisted ? this.callbacks.isWhitelisted(actorMember) : false;
+
+    if (!isOwner && !isBotOwner && !isAdmin && !isWhitelisted) {
       return {
         ok: false,
-        reason: "Bu komutu kullanabilmek için Yönetici (Administrator) yetkisine sahip olmalısınız."
+        reason: "Bu komutu kullanabilmek için Yönetici (Administrator) veya Whitelist yetkisine sahip olmalısınız."
       };
     }
 
@@ -218,7 +223,7 @@ export class VedoRoleLimitManager {
       };
     }
 
-    if (!isOwner) {
+    if (!isOwner && !isBotOwner) {
       const highestRole = actorMember.roles?.highest;
       if (!highestRole) {
         return {
@@ -235,6 +240,24 @@ export class VedoRoleLimitManager {
           ok: false,
           reason: "Seçtiğiniz rol, kendi en yüksek rolünüzle eşit veya daha yüksek pozisyonda."
         };
+      }
+
+      const criticalPerms = [
+        PermissionsBitField.Flags.Administrator,
+        PermissionsBitField.Flags.ManageGuild,
+        PermissionsBitField.Flags.ManageWebhooks
+      ];
+      if (role.permissions && typeof role.permissions.has === "function") {
+        const actorLacksCritical = criticalPerms.some(
+          (perm) => role.permissions.has(perm) && !isAdmin && !actorMember.permissions?.has(perm)
+        );
+        if (actorLacksCritical) {
+          return {
+            ok: false,
+            reason:
+              "Yönetici, Sunucuyu Yönet veya Webhook Yönet yetkisi içeren kritik roller yalnızca Sunucu Sahibi / Bot Sahibi veya aynı yetkiye sahip üst yöneticiler tarafından verilebilir."
+          };
+        }
       }
     }
 

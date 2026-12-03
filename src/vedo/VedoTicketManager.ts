@@ -83,13 +83,8 @@ export class VedoTicketManager {
       items: [
         {
           icon: "user",
-          title: "OOC İSİM",
-          description: "Başvuruda gerçek isminizi belirtiniz."
-        },
-        {
-          icon: "clock",
-          title: "OOC YAŞ",
-          description: "Yaş bilginizi eksiksiz doldurunuz."
+          title: "OOC İSİM & YAŞ",
+          description: "Başvuruda gerçek isminiz ve yaşınız."
         },
         {
           icon: "bell",
@@ -107,9 +102,16 @@ export class VedoTicketManager {
           description: "Oyun içi K/DA oranınızı paylaşınız."
         },
         {
-          icon: "crown",
-          title: "Rol Süreci",
-          description: "Başlangıç ve onay sonrası rol aktarımı."
+          icon: "file",
+          title: "Biyografi (Zorunlu)",
+          description: "Formda kısa biyografi doldurmak zorunludur.",
+          accent: "#F59E0B"
+        },
+        {
+          icon: "bolt",
+          title: "Kill POV Videosu",
+          description: "Mülakat odasına Kill POV videosu atınız.",
+          accent: "#F59E0B"
         }
       ]
     });
@@ -118,7 +120,8 @@ export class VedoTicketManager {
       .setAccentColor(VEDO_THEME_COLORS.gold)
       .setImageBuffer(cardBuffer, "vedo-mulakat-panel.png")
       .addTextDisplay(
-        `› **Verilecek Rol:** ${regRoleMention}  •  **Alınacak Rol:** ${unregRoleMention}`
+        `› **Zorunlu Şart:** Başvuru formunda **Biyografi** doldurmak zorunludur; başvurunuz açıldığında odanıza **Kill POV** videonuzu veya linkinizi gönderiniz.\n` +
+        `› **Verilecek Rol:** ${regRoleMention}  •  **Alınacak Rol:** ${unregRoleMention}  •  *Sonuç DM ile bildirilir*`
       )
       .addSeparator(true, 1)
       .addActionRow([
@@ -141,21 +144,13 @@ export class VedoTicketManager {
       .setCustomId("vedo_ticket_modal_submit")
       .setTitle("Mülakat Başvuru Formu");
 
-    const nameInput = new TextInputBuilder()
-      .setCustomId("vedo_ticket_field_name")
-      .setLabel("OOC İSİM")
+    const nameAgeInput = new TextInputBuilder()
+      .setCustomId("vedo_ticket_field_name_age")
+      .setLabel("OOC İSİM & YAŞ")
       .setStyle(TextInputStyle.Short)
-      .setPlaceholder("Adınız")
+      .setPlaceholder("Örn: Ahmet / 22")
       .setRequired(true)
-      .setMaxLength(32);
-
-    const ageInput = new TextInputBuilder()
-      .setCustomId("vedo_ticket_field_age")
-      .setLabel("OOC YAŞ")
-      .setStyle(TextInputStyle.Short)
-      .setPlaceholder("Yaşınız")
-      .setRequired(true)
-      .setMaxLength(3);
+      .setMaxLength(40);
 
     const hoursInput = new TextInputBuilder()
       .setCustomId("vedo_ticket_field_hours")
@@ -179,12 +174,21 @@ export class VedoTicketManager {
       .setRequired(true)
       .setMaxLength(16);
 
+    const bioInput = new TextInputBuilder()
+      .setCustomId("vedo_ticket_field_bio")
+      .setLabel("Biyografi (Zorunlu)")
+      .setStyle(TextInputStyle.Paragraph)
+      .setPlaceholder("Kendinizi kısaca tanıtınız (deneyim, geçmiş ekipler, oyun tarzı vb.)")
+      .setRequired(true)
+      .setMinLength(1)
+      .setMaxLength(1000);
+
     modal.addComponents(
-      new ActionRowBuilder<TextInputBuilder>().addComponents(nameInput),
-      new ActionRowBuilder<TextInputBuilder>().addComponents(ageInput),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(nameAgeInput),
       new ActionRowBuilder<TextInputBuilder>().addComponents(hoursInput),
       new ActionRowBuilder<TextInputBuilder>().addComponents(strikeInput),
-      new ActionRowBuilder<TextInputBuilder>().addComponents(kdaInput)
+      new ActionRowBuilder<TextInputBuilder>().addComponents(kdaInput),
+      new ActionRowBuilder<TextInputBuilder>().addComponents(bioInput)
     );
 
     try {
@@ -224,11 +228,38 @@ export class VedoTicketManager {
     };
 
     try {
-      const oocName = interaction.fields.getTextInputValue("vedo_ticket_field_name");
-      const oocAge = interaction.fields.getTextInputValue("vedo_ticket_field_age");
-      const primeHours = interaction.fields.getTextInputValue("vedo_ticket_field_hours");
-      const strikeAccept = interaction.fields.getTextInputValue("vedo_ticket_field_strike");
-      const kda = interaction.fields.getTextInputValue("vedo_ticket_field_kda");
+      const getFieldSafe = (fieldId: string): string => {
+        try {
+          return interaction.fields.getTextInputValue(fieldId).trim();
+        } catch {
+          return "";
+        }
+      };
+
+      const oocNameAge =
+        getFieldSafe("vedo_ticket_field_name_age") ||
+        [getFieldSafe("vedo_ticket_field_name"), getFieldSafe("vedo_ticket_field_age")]
+          .filter(Boolean)
+          .join(" / ");
+      const primeHours = getFieldSafe("vedo_ticket_field_hours");
+      const strikeAccept = getFieldSafe("vedo_ticket_field_strike");
+      const kda = getFieldSafe("vedo_ticket_field_kda");
+      const biography = getFieldSafe("vedo_ticket_field_bio");
+
+      if (!oocNameAge || !biography) {
+        const errText = !biography
+          ? "Biyografi alanı boş bırakılamaz. Lütfen kendinizi tanıtan kısa bir biyografi yazarak tekrar başvurunuz."
+          : "OOC İsim & Yaş alanı boş bırakılamaz.";
+        const validationErr = new VedoContainerBuilder()
+          .setAccentColor(VEDO_THEME_COLORS.danger)
+          .addTextDisplay(
+            `### Eksik Başvuru Bilgisi\n` +
+            `› *${errText}*`
+          )
+          .setFooter("Made by Noz");
+        await sendEphemeralResult(validationErr);
+        return;
+      }
 
       const botMember = guild.members?.me;
       if (botMember && !botMember.permissions.has(PermissionsBitField.Flags.ManageChannels)) {
@@ -254,7 +285,8 @@ export class VedoTicketManager {
             PermissionsBitField.Flags.ViewChannel,
             PermissionsBitField.Flags.SendMessages,
             PermissionsBitField.Flags.ReadMessageHistory,
-            PermissionsBitField.Flags.AttachFiles
+            PermissionsBitField.Flags.AttachFiles,
+            PermissionsBitField.Flags.EmbedLinks
           ]
         }
       ];
@@ -356,13 +388,8 @@ export class VedoTicketManager {
             },
             {
               icon: "file",
-              title: "OOC İsim",
-              description: oocName
-            },
-            {
-              icon: "clock",
-              title: "OOC Yaş",
-              description: oocAge
+              title: "OOC İsim & Yaş",
+              description: oocNameAge
             },
             {
               icon: "bell",
@@ -378,6 +405,12 @@ export class VedoTicketManager {
               icon: "target",
               title: "K/DA",
               description: kda
+            },
+            {
+              icon: "bolt",
+              title: "Kill POV Videosu",
+              description: "Bu odaya video veya klip linki bekleniyor",
+              accent: "#F59E0B"
             }
           ]
         });
@@ -385,6 +418,8 @@ export class VedoTicketManager {
         console.error("[VedoTicketManager] Başvuru kartı oluşturulamadı:", cardErr);
       }
 
+      const safeBio = biography.length > 950 ? `${biography.slice(0, 947)}...` : biography;
+      const sanitizedBio = safeBio.replace(/```/g, "'''");
       const staffMention = this.config.staffRoleId ? `<@&${this.config.staffRoleId}>` : "Yetkililer";
       const buildTicketContainer = (includeImage: boolean): VedoContainerBuilder => {
         const builder = new VedoContainerBuilder()
@@ -395,15 +430,18 @@ export class VedoTicketManager {
           builder
             .setImageBuffer(cardBuffer, "vedo-basvuru-karti.png")
             .addTextDisplay(
-              `› **Aday:** <@${user.id}>  •  **Tarih:** <t:${Math.floor(Date.now() / 1000)}:R>`
+              `› **Aday:** <@${user.id}>  •  **Tarih:** <t:${Math.floor(Date.now() / 1000)}:R>\n` +
+              `› **Biyografi (Zorunlu):**\n\`\`\`text\n${sanitizedBio}\n\`\`\`\n` +
+              `› **Kill POV Videosu:** <@${user.id}>, lütfen Kill POV videonuzu (video dosyası veya YouTube/Medal/Streamable linki) **bu odaya** gönderiniz.`
             );
         } else {
           builder.addTextDisplay(
             `### Yeni Mülakat Başvurusu\n` +
             `› **Aday:** <@${user.id}> (\`${user.tag}\`)\n` +
-            `› **OOC İsim:** \`${oocName}\`  •  **OOC Yaş:** \`${oocAge}\`\n` +
-            `› **Prime Saatler:** \`${primeHours}\`  •  **3 Strike:** \`${strikeAccept}\`\n` +
-            `› **K/DA:** \`${kda}\`  •  **Tarih:** <t:${Math.floor(Date.now() / 1000)}:R>`
+            `› **OOC İsim & Yaş:** \`${oocNameAge}\`  •  **K/DA:** \`${kda}\`\n` +
+            `› **Prime Saatler:** \`${primeHours}\`  •  **3 Strike:** \`${strikeAccept}\`  •  **Tarih:** <t:${Math.floor(Date.now() / 1000)}:R>\n` +
+            `› **Biyografi (Zorunlu):**\n\`\`\`text\n${sanitizedBio}\n\`\`\`\n` +
+            `› **Kill POV Videosu:** <@${user.id}>, lütfen Kill POV videonuzu (video dosyası veya klip linki) **bu odaya** gönderiniz.`
           );
         }
 
@@ -449,7 +487,7 @@ export class VedoTicketManager {
         .addTextDisplay(
           `### Başvurunuz Alındı\n` +
           `› **Mülakat Odanız:** <#${ticketChannel.id}>\n` +
-          `› *Yetkililerimiz en kısa sürede odanızda sizinle iletişime geçecektir.*`
+          `› *Yetkililerimiz incelemesi için lütfen açılan odada **Kill POV** videonuzu paylaşınız.*`
         )
         .addSeparator(true, 1)
         .setFooter("Made by Noz");
@@ -466,6 +504,74 @@ export class VedoTicketManager {
         )
         .setFooter("Made by Noz");
       await sendEphemeralResult(errContainer);
+    }
+  }
+
+  private async sendDecisionDM(
+    guild: Guild,
+    targetUserId: string,
+    actorId: string,
+    decision: "approved" | "rejected",
+    resolvedMember?: any
+  ): Promise<boolean> {
+    let targetUser: any = resolvedMember?.user || null;
+    if (!targetUser && this.client.users) {
+      try {
+        targetUser = await withTicketTimeout(
+          this.client.users.fetch(targetUserId),
+          8000,
+          "Kullanıcı bilgisi alınırken zaman aşımı"
+        );
+      } catch {
+        targetUser = this.client.users.cache?.get(targetUserId) || null;
+      }
+    }
+
+    if (!targetUser || typeof targetUser.send !== "function") {
+      return false;
+    }
+
+    const isApproved = decision === "approved";
+    const regRoleMention = this.config.registeredRoleId
+      ? `<@&${this.config.registeredRoleId}>`
+      : "@Querencia";
+    const resultText = isApproved
+      ? `Tebrikler! Mülakat başvurunuz onaylandı ve ${regRoleMention} rolünüz tanımlandı.`
+      : `Maalesef mülakat başvurunuz yetkili ekibimiz tarafından olumlu değerlendirilmedi.`;
+
+    const dmContainer = new VedoContainerBuilder()
+      .setAccentColor(isApproved ? VEDO_THEME_COLORS.success : VEDO_THEME_COLORS.danger)
+      .addTextDisplay(
+        `### ${isApproved ? "Mülakat Başvurunuz Kabul Edildi" : "Mülakat Başvurunuz Reddedildi"}\n` +
+        `› **Sunucu:** ${guild.name || "Querencia"}\n` +
+        `› **Değerlendiren Yetkili:** <@${actorId}>\n` +
+        `› **Sonuç:** ${resultText}\n` +
+        `› **Tarih:** <t:${Math.floor(Date.now() / 1000)}:R>`
+      )
+      .addSeparator(true, 1)
+      .setFooter("Made by Noz");
+
+    try {
+      await withTicketTimeout(
+        targetUser.send(dmContainer.toReply()),
+        10000,
+        "DM gönderimi zaman aşımına uğradı"
+      );
+      return true;
+    } catch (error) {
+      console.warn(`[VedoTicketManager] Adaya DM gönderilemedi (${targetUserId}):`, error);
+      return false;
+    }
+  }
+
+  private async sendDecisionReply(
+    interaction: ButtonInteraction,
+    container: VedoContainerBuilder
+  ): Promise<void> {
+    try {
+      await interaction.editReply(container.toEditReply());
+    } catch {
+      await interaction.followUp(container.toReply()).catch(() => {});
     }
   }
 
@@ -541,6 +647,15 @@ export class VedoTicketManager {
         }
       }
 
+      const dmSent = await this.sendDecisionDM(
+        interaction.guild,
+        targetUserId,
+        interaction.user.id,
+        "approved",
+        targetMember
+      );
+      const dmStatus = dmSent ? "`Gönderildi`" : "`İletilemedi (DM Kapalı)`";
+
       const regRoleMention = this.config.registeredRoleId ? `<@&${this.config.registeredRoleId}>` : "@querencia";
       const unregRoleMention = this.config.unregisteredRoleId ? `<@&${this.config.unregisteredRoleId}>` : "@Mülakat";
 
@@ -551,16 +666,13 @@ export class VedoTicketManager {
           `› **Onaylanan Üye:** <@${targetUserId}>\n` +
           `› **Onaylayan Yetkili:** <@${interaction.user.id}>\n` +
           `› **İşlem Zamanı:** <t:${Math.floor(Date.now() / 1000)}:R>\n` +
-          `› **Rol Aktarımı:** ${unregRoleMention} alındı — ${regRoleMention} verildi`
+          `› **Rol Aktarımı:** ${unregRoleMention} alındı — ${regRoleMention} verildi\n` +
+          `› **DM Bildirimi:** ${dmStatus}`
         )
         .addSeparator(true, 1)
         .setFooter("Made by Noz");
 
-      try {
-        await interaction.editReply(approveContainer.toEditReply());
-      } catch {
-        await interaction.followUp(approveContainer.toReply()).catch(() => {});
-      }
+      await this.sendDecisionReply(interaction, approveContainer);
       return;
     }
 
@@ -574,6 +686,15 @@ export class VedoTicketManager {
       }
 
       const targetUserId = interaction.customId.replace("vedo_ticket_reject_", "");
+      const targetMember = await interaction.guild.members.fetch(targetUserId).catch(() => null);
+      const dmSent = await this.sendDecisionDM(
+        interaction.guild,
+        targetUserId,
+        interaction.user.id,
+        "rejected",
+        targetMember
+      );
+      const dmStatus = dmSent ? "`Gönderildi`" : "`İletilemedi (DM Kapalı)`";
 
       const rejectContainer = new VedoContainerBuilder()
         .setAccentColor(VEDO_THEME_COLORS.danger)
@@ -582,16 +703,13 @@ export class VedoTicketManager {
           `› **Aday:** <@${targetUserId}>\n` +
           `› **Reddeden Yetkili:** <@${interaction.user.id}>\n` +
           `› **İşlem Zamanı:** <t:${Math.floor(Date.now() / 1000)}:R>\n` +
+          `› **DM Bildirimi:** ${dmStatus}\n` +
           `› **Durum:** *Yetkili incelemesi sonucunda olumsuz değerlendirildi.*`
         )
         .addSeparator(true, 1)
         .setFooter("Made by Noz");
 
-      try {
-        await interaction.editReply(rejectContainer.toEditReply());
-      } catch {
-        await interaction.followUp(rejectContainer.toReply()).catch(() => {});
-      }
+      await this.sendDecisionReply(interaction, rejectContainer);
       return;
     }
   }

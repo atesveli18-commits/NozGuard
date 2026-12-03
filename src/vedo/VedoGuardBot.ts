@@ -20,10 +20,12 @@ import path from "path";
 import crypto from "crypto";
 import { VedoAuditGuard, IVedoRoleGuardLimit } from "./VedoAuditGuard";
 import { VedoSpamGuard } from "./VedoSpamGuard";
+import { VedoCriticalGuard } from "./VedoCriticalGuard";
 import { VedoDatabase } from "./VedoDatabase";
 import { VedoVoiceManager } from "./VedoVoiceManager";
 import { VedoTicketManager } from "./VedoTicketManager";
 import { VedoRoleLimitManager } from "./VedoRoleLimitManager";
+import { VedoLockdownManager } from "./VedoLockdownManager";
 import { VedoContainerBuilder, VEDO_THEME_COLORS } from "./VedoContainerBuilder";
 import { VedoTweetCard } from "./VedoTweetCard";
 import { VedoThemeCard } from "./VedoThemeCard";
@@ -73,6 +75,8 @@ export class VedoGuardBot {
   public voiceManager: VedoVoiceManager;
   public ticketManager: VedoTicketManager;
   public roleLimitManager: VedoRoleLimitManager;
+  public lockdownManager: VedoLockdownManager;
+  public criticalGuard: VedoCriticalGuard;
   private config: IVedoGuardConfig;
   private auditGuard: VedoAuditGuard;
   private spamGuard: VedoSpamGuard;
@@ -82,6 +86,8 @@ export class VedoGuardBot {
   constructor(config: IVedoGuardConfig) {
     this.config = {
       ...config,
+      whitelistedUsers: Array.isArray(config.whitelistedUsers) ? [...config.whitelistedUsers] : [],
+      whitelistedRoles: Array.isArray(config.whitelistedRoles) ? [...config.whitelistedRoles] : [],
       roleLimits: config.roleLimits ? { ...config.roleLimits } : {}
     };
 
@@ -90,6 +96,7 @@ export class VedoGuardBot {
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMembers,
         GatewayIntentBits.GuildModeration,
+        GatewayIntentBits.GuildWebhooks,
         GatewayIntentBits.GuildMessages,
         GatewayIntentBits.MessageContent,
         GatewayIntentBits.GuildVoiceStates
@@ -150,6 +157,27 @@ export class VedoGuardBot {
         this.saveConfig();
         return await VedoDatabase.saveRoleLimits(this.config.guildId, this.config.roleLimits);
       },
+      getLogChannelId: () => this.config.logChannelId,
+      isWhitelisted: (member: GuildMember) => this.isWhitelistedMember(member, member.id),
+      isBotOwner: (userId: string) => this.isBotOwner(userId)
+    });
+
+    this.criticalGuard = new VedoCriticalGuard({
+      isBotOwner: (userId: string) => this.isBotOwner(userId),
+      isWhitelistedUser: (userId: string) => this.config.whitelistedUsers.includes(userId),
+      revokeWhitelistUser: async (userId: string) => {
+        if (!this.config.whitelistedUsers.includes(userId)) {
+          return false;
+        }
+        await this.applyWhitelistChange("cikar", userId, undefined);
+        return true;
+      },
+      getLogChannelId: () => this.config.logChannelId,
+      getFallbackRoleId: () => this.config.registeredRoleId
+    });
+
+    this.lockdownManager = new VedoLockdownManager({
+      getQuerenciaRoleId: () => this.config.registeredRoleId,
       getLogChannelId: () => this.config.logChannelId
     });
 
@@ -211,12 +239,11 @@ export class VedoGuardBot {
     }
   }
 
-  private async registerSlashCommands(): Promise<void> {
+  private buildSlashCommands(): { toJSON(): any }[] {
     const commands = [
       new SlashCommandBuilder()
         .setName("kayit")
         .setDescription("Kayıt ve mülakat sistemini yönetir")
-        .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
         .addSubcommand((sub) =>
           sub
             .setName("ayarla")
@@ -257,7 +284,6 @@ export class VedoGuardBot {
       new SlashCommandBuilder()
         .setName("mulakat")
         .setDescription("Mülakat onayında verilecek ve alınacak rolleri yönetir")
-        .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
         .addSubcommand((sub) =>
           sub
             .setName("verilecek-rol")
@@ -278,7 +304,6 @@ export class VedoGuardBot {
       new SlashCommandBuilder()
         .setName("ticket")
         .setDescription("Ticket ve mülakat odası yönetim komutları")
-        .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
         .addSubcommand((sub) =>
           sub
             .setName("ayarla")
@@ -320,7 +345,6 @@ export class VedoGuardBot {
       new SlashCommandBuilder()
         .setName("guard")
         .setDescription("Sunucu koruma, log, ses ve limit yönetim komutları")
-        .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
         .addSubcommand((sub) =>
           sub
             .setName("ayarla")
@@ -365,9 +389,37 @@ export class VedoGuardBot {
         ),
 
       new SlashCommandBuilder()
+        .setName("whitelist")
+        .setDescription("Bot komutlarına erişebilecek güvenilir kullanıcı/rol listesini yönetir (Yalnızca Sahip)")
+        .addSubcommand((sub) =>
+          sub
+            .setName("ekle")
+            .setDescription("Seçilen kullanıcıyı veya rolü whitelist'e ekler")
+            .addUserOption((opt) =>
+              opt.setName("kullanici").setDescription("Whitelist'e eklenecek kullanıcı").setRequired(false)
+            )
+            .addRoleOption((opt) =>
+              opt.setName("rol").setDescription("Whitelist'e eklenecek rol").setRequired(false)
+            )
+        )
+        .addSubcommand((sub) =>
+          sub
+            .setName("cikar")
+            .setDescription("Seçilen kullanıcıyı veya rolü whitelist'ten çıkarır")
+            .addUserOption((opt) =>
+              opt.setName("kullanici").setDescription("Whitelist'ten çıkarılacak kullanıcı").setRequired(false)
+            )
+            .addRoleOption((opt) =>
+              opt.setName("rol").setDescription("Whitelist'ten çıkarılacak rol").setRequired(false)
+            )
+        )
+        .addSubcommand((sub) =>
+          sub.setName("liste").setDescription("Aktif whitelist kullanıcılarını, rollerini ve kritik koruma kurallarını listeler")
+        ),
+
+      new SlashCommandBuilder()
         .setName("rolver")
         .setDescription("Kullanıcıya rol verir ve role özel guard limitlerini belirler")
-        .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
         .addRoleOption((opt) =>
           opt.setName("rol").setDescription("Kullanıcıya verilecek rol").setRequired(true)
         )
@@ -388,7 +440,6 @@ export class VedoGuardBot {
       new SlashCommandBuilder()
         .setName("emojiyukle")
         .setDescription("Seçilen .zip arşivindeki veya görseldeki tüm emojileri querencia adıyla yükler")
-        .setDefaultMemberPermissions(PermissionsBitField.Flags.ManageGuildExpressions)
         .addAttachmentOption((opt) =>
           opt
             .setName("dosya")
@@ -399,7 +450,6 @@ export class VedoGuardBot {
       new SlashCommandBuilder()
         .setName("giris-cikis")
         .setDescription("Sunucuya girenleri ve çıkanları görüntüler veya log kanalını ayarlar")
-        .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
         .addSubcommand((sub) =>
           sub
             .setName("liste")
@@ -426,7 +476,6 @@ export class VedoGuardBot {
       new SlashCommandBuilder()
         .setName("ses")
         .setDescription("Ses sistemleri ve AFK yönetimi")
-        .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
         .addSubcommand((sub) =>
           sub
             .setName("afk")
@@ -475,7 +524,6 @@ export class VedoGuardBot {
       new SlashCommandBuilder()
         .setName("sil")
         .setDescription("Belirtilen miktarda mesajı kanaldan toplu olarak siler")
-        .setDefaultMemberPermissions(PermissionsBitField.Flags.ManageMessages)
         .addIntegerOption((option) =>
           option
             .setName("sayi")
@@ -495,20 +543,36 @@ export class VedoGuardBot {
 
       new SlashCommandBuilder()
         .setName("kayit-paneli")
-        .setDescription("Mülakat ve kayıt başvuru panelini kanala kurar")
-        .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator),
+        .setDescription("Mülakat ve kayıt başvuru panelini kanala kurar"),
 
       new SlashCommandBuilder()
         .setName("ses-paneli")
-        .setDescription("7/24 ses kontrol panelini kanala gönderir")
+        .setDescription("7/24 ses kontrol panelini kanala gönderir"),
+
+      new SlashCommandBuilder()
+        .setName("kapat")
+        .setDescription("Sunucudaki tüm odaları gizler ve tüm üyelerin rollerini alır (Yalnızca Sahip)")
+        .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator),
+
+      new SlashCommandBuilder()
+        .setName("aç")
+        .setDescription("Gizlenen odaları açar ve herkese querencia rolü verir (Yalnızca Sahip)")
         .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
     ];
 
+    return commands;
+  }
+
+  public getSlashCommandDefinitions(): any[] {
+    return this.buildSlashCommands().map((c) => c.toJSON());
+  }
+
+  private async registerSlashCommands(): Promise<void> {
     try {
       const rest = new REST().setToken(this.token);
       await rest.put(
         Routes.applicationGuildCommands(this.client.user!.id, this.config.guildId),
-        { body: commands.map((c) => c.toJSON()) }
+        { body: this.getSlashCommandDefinitions() }
       );
       console.log("[VedoGuard] Slash komutları (/) başarıyla sunucuya kaydedildi.");
     } catch (error) {
@@ -608,7 +672,7 @@ export class VedoGuardBot {
         {
           icon: "shield",
           title: "Guard & Güvenlik",
-          description: "/guard ayarla, limitler, whitelist, /rolver"
+          description: "/guard ayarla, limitler, /whitelist, /rolver"
         },
         {
           icon: "mic",
@@ -617,8 +681,8 @@ export class VedoGuardBot {
         },
         {
           icon: "power",
-          title: "Bot Kontrolü",
-          description: "/bot durum ve /bot panel (Sahip)"
+          title: "Bot & Sunucu Kontrolü",
+          description: "/bot durum, /bot panel, /kapat, /aç (Sahip)"
         },
         {
           icon: "chat",
@@ -634,8 +698,8 @@ export class VedoGuardBot {
       .addTextDisplay(
         `› **Mülakat & Kayıt:** \`/mulakat verilecek-rol\`, \`/mulakat alinacak-rol\`, \`/kayit kur\`, \`/kayit bilgi\`\n` +
         `› **Ticket:** \`/ticket ayarla\`, \`/ticket kur\`, \`/ticket kapat\`\n` +
-        `› **Guard & Rol Limiti:** \`/guard ayarla\`, \`/guard limitler\`, \`/guard whitelist\`, \`/rolver\`\n` +
-        `› **Ses & Topluluk:** \`/ses afk\`, \`/ses-paneli\`, \`/bot durum\`, \`/bot panel\`, \`/emojiyukle\`, \`/giris-cikis\`, \`/tweet\`, \`/sil\`, \`/ping\``
+        `› **Guard & Whitelist:** \`/guard ayarla\`, \`/guard limitler\`, \`/whitelist\`, \`/rolver\` *(URL, Ad/İkon/Banner, Bot Ekleme ve Webhook koruması tüm whitelist üyeleri için aktiftir)*\n` +
+        `› **Ses & Topluluk:** \`/ses afk\`, \`/ses-paneli\`, \`/bot durum\`, \`/bot panel\`, \`/kapat\`, \`/aç\`, \`/emojiyukle\`, \`/giris-cikis\`, \`/tweet\`, \`/sil\`, \`/ping\``
       )
       .addSeparator(true, 1)
       .setFooter("Made by Noz");
@@ -650,6 +714,196 @@ export class VedoGuardBot {
       .map((id) => id.trim())
       .filter((id) => id.length > 0);
     return ownerIds.includes(userId);
+  }
+
+  public isServerOrBotOwner(userId: string, guild?: Guild | null): boolean {
+    if (this.isBotOwner(userId)) {
+      return true;
+    }
+    if (guild && guild.ownerId === userId) {
+      return true;
+    }
+    return false;
+  }
+
+  public isWhitelistedMember(member?: GuildMember | null, userId?: string): boolean {
+    const targetId = userId || member?.id;
+    if (targetId && this.config.whitelistedUsers.includes(targetId)) {
+      return true;
+    }
+    if (
+      member?.roles?.cache &&
+      member.roles.cache.some((role) => this.config.whitelistedRoles.includes(role.id))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  public async hasCommandAccess(
+    interaction: ChatInputCommandInteraction,
+    requiredPermission?: bigint
+  ): Promise<boolean> {
+    if (!interaction.guild) {
+      return false;
+    }
+    if (this.isServerOrBotOwner(interaction.user.id, interaction.guild)) {
+      return true;
+    }
+
+    let member = (interaction.member as GuildMember | null) || null;
+    if ((!member || !member.roles?.cache) && interaction.guild.members) {
+      if (typeof interaction.guild.members.fetch === "function") {
+        member = await interaction.guild.members.fetch(interaction.user.id).catch(() => member);
+      }
+      if (!member && interaction.guild.members.cache) {
+        member = interaction.guild.members.cache.get(interaction.user.id) || null;
+      }
+    }
+
+    if (this.isWhitelistedMember(member, interaction.user.id)) {
+      return true;
+    }
+
+    if (requiredPermission) {
+      if (
+        member?.permissions &&
+        typeof member.permissions.has === "function" &&
+        member.permissions.has(requiredPermission)
+      ) {
+        return true;
+      }
+      if (
+        interaction.memberPermissions &&
+        typeof interaction.memberPermissions.has === "function" &&
+        interaction.memberPermissions.has(requiredPermission)
+      ) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private getUnauthorizedContainer(customMessage?: string): VedoContainerBuilder {
+    return new VedoContainerBuilder()
+      .setAccentColor(VEDO_THEME_COLORS.danger)
+      .addTextDisplay(
+        `### Yetkisiz İşlem\n` +
+        `› *${customMessage || "Bu komutu kullanabilmek için Yönetici veya Whitelist yetkisine sahip olmalısınız."}*`
+      )
+      .addSeparator(true, 1)
+      .setFooter("Made by Noz");
+  }
+
+  public async applyWhitelistChange(
+    action: "ekle" | "cikar",
+    userId?: string,
+    roleId?: string
+  ): Promise<boolean> {
+    if (!Array.isArray(this.config.whitelistedUsers)) {
+      this.config.whitelistedUsers = [];
+    }
+    if (!Array.isArray(this.config.whitelistedRoles)) {
+      this.config.whitelistedRoles = [];
+    }
+
+    if (action === "ekle") {
+      if (userId) {
+        if (!this.config.whitelistedUsers.includes(userId)) {
+          this.config.whitelistedUsers.push(userId);
+        }
+        this.auditGuard.addWhitelistedUser(userId);
+        this.spamGuard.addWhitelistedUser(userId);
+      }
+      if (roleId) {
+        if (!this.config.whitelistedRoles.includes(roleId)) {
+          this.config.whitelistedRoles.push(roleId);
+        }
+        this.auditGuard.addWhitelistedRole(roleId);
+        this.spamGuard.addWhitelistedRole(roleId);
+      }
+    } else {
+      if (userId) {
+        this.config.whitelistedUsers = this.config.whitelistedUsers.filter((id) => id !== userId);
+        this.auditGuard.removeWhitelistedUser(userId);
+        this.spamGuard.removeWhitelistedUser(userId);
+      }
+      if (roleId) {
+        this.config.whitelistedRoles = this.config.whitelistedRoles.filter((id) => id !== roleId);
+        this.auditGuard.removeWhitelistedRole(roleId);
+        this.spamGuard.removeWhitelistedRole(roleId);
+      }
+    }
+
+    this.saveConfig();
+    return await VedoDatabase.saveWhitelist(
+      this.config.guildId,
+      this.config.whitelistedUsers,
+      this.config.whitelistedRoles
+    );
+  }
+
+  public async getWhitelistContainer(guild?: Guild | null): Promise<VedoContainerBuilder> {
+    const users = this.config.whitelistedUsers || [];
+    const roles = this.config.whitelistedRoles || [];
+
+    const usersText =
+      users.length > 0 ? users.slice(0, 15).map((id) => `<@${id}>`).join(", ") : "`Henüz eklenmedi`";
+    const rolesText =
+      roles.length > 0 ? roles.slice(0, 15).map((id) => `<@&${id}>`).join(", ") : "`Henüz eklenmedi`";
+
+    let cardBuffer: Buffer | null = null;
+    try {
+      cardBuffer = await VedoThemeCard.generate({
+        title: "WHITELIST YÖNETİMİ",
+        greeting: "Querencia Güvenlik Politikası,",
+        subtitle: "Whitelist üyeleri bot komutlarını kullanabilir; URL, sunucu ayarları, bot ve webhook korumasına takılır.",
+        accentColor: "#D4AF37",
+        watermark: "QUERENCIA",
+        iconUrl: guild?.iconURL({ extension: "png", size: 128 }) || undefined,
+        columns: 2,
+        items: [
+          {
+            icon: "user",
+            title: "Whitelist Kullanıcılar",
+            description: `${users.length} kayıtlı kullanıcı`
+          },
+          {
+            icon: "crown",
+            title: "Whitelist Roller",
+            description: `${roles.length} kayıtlı rol`
+          },
+          {
+            icon: "check",
+            title: "İzinli Komutlar",
+            description: "Tüm bot komutları (/whitelist ve /bot hariç)",
+            accent: "#22C55E"
+          },
+          {
+            icon: "lock",
+            title: "Kritik Kısıtlama",
+            description: "URL, Ad/İkon/Banner, Bot ve Webhook yasaklı",
+            accent: "#EF4444"
+          }
+        ]
+      });
+    } catch {}
+
+    const container = new VedoContainerBuilder().setAccentColor(VEDO_THEME_COLORS.gold);
+    if (cardBuffer) {
+      container.setImageBuffer(cardBuffer, "vedo-whitelist.png");
+    }
+
+    return container
+      .addTextDisplay(
+        `### Aktif Whitelist Listesi\n` +
+        `› **Kullanıcılar (${users.length}):** ${usersText}\n` +
+        `› **Roller (${roles.length}):** ${rolesText}\n` +
+        `› **Kritik Koruma:** *Whitelist üyeleri Özel URL, Sunucu Adı/İkonu/Banner'ı, Bot Ekleme ve Webhook Oluşturma işlemlerine müdahale ederse değişiklik geri alınır, whitelist ve yetkili rolleri sıfırlanır.*`
+      )
+      .addSeparator(true, 1)
+      .setFooter("Made by Noz");
   }
 
   public async getBotControlContainer(guild?: Guild | null): Promise<VedoContainerBuilder> {
@@ -858,12 +1112,68 @@ export class VedoGuardBot {
       return;
     }
 
+    if (commandName === "whitelist") {
+      if (!this.isServerOrBotOwner(interaction.user.id, interaction.guild)) {
+        await interaction.reply(
+          this.getUnauthorizedContainer(
+            "Whitelist yönetimi yalnızca Sunucu Sahibi ve Bot Sahibi tarafından yapılabilir."
+          ).toEphemeralReply()
+        );
+        return;
+      }
+
+      const sub = interaction.options.getSubcommand();
+      if (sub === "liste") {
+        await interaction.deferReply();
+        const wlContainer = await this.getWhitelistContainer(interaction.guild);
+        await interaction.editReply(wlContainer.toEditReply());
+        return;
+      }
+
+      const kullanici = interaction.options.getUser("kullanici");
+      const rol = interaction.options.getRole("rol");
+      if (!kullanici && !rol) {
+        const errContainer = new VedoContainerBuilder()
+          .setAccentColor(VEDO_THEME_COLORS.danger)
+          .addTextDisplay(
+            `### Eksik Bilgi\n` +
+            `› *Lütfen bir kullanıcı veya rol belirtiniz.*`
+          )
+          .setFooter("Made by Noz");
+        await interaction.reply(errContainer.toEphemeralReply());
+        return;
+      }
+
+      const mode = sub === "ekle" ? "ekle" : "cikar";
+      const mongoSaved = await this.applyWhitelistChange(mode, kullanici?.id, rol?.id);
+
+      const container = new VedoContainerBuilder()
+        .setAccentColor(mode === "ekle" ? VEDO_THEME_COLORS.success : VEDO_THEME_COLORS.warning)
+        .addTextDisplay(
+          `### Whitelist Güncellendi\n` +
+          `› **İşlem:** \`${mode === "ekle" ? "Eklendi" : "Çıkarıldı"}\`\n` +
+          (kullanici ? `› **Kullanıcı:** <@${kullanici.id}>\n` : "") +
+          (rol ? `› **Rol:** <@&${rol.id}>\n` : "") +
+          `› **Kayıt:** ${mongoSaved ? "`Kalıcı (MongoDB + Config)`" : "`Config`"}\n` +
+          `› **Kritik Kısıtlama:** *Whitelist üyeleri tüm bot komutlarını (/whitelist ve /bot hariç) kullanabilir; URL, Sunucu Adı/İkonu/Banner'ı, Bot Ekleme ve Webhook korumasına takılır.*`
+        )
+        .addSeparator(true, 1)
+        .setFooter("Made by Noz");
+
+      await interaction.reply(container.toReply());
+      return;
+    }
+
     if (commandName === "rolver") {
       await this.roleLimitManager.handleSlashCommand(interaction);
       return;
     }
 
     if (commandName === "mulakat") {
+      if (!(await this.hasCommandAccess(interaction, PermissionsBitField.Flags.Administrator))) {
+        await interaction.reply(this.getUnauthorizedContainer().toEphemeralReply());
+        return;
+      }
       const sub = interaction.options.getSubcommand();
       const rol = interaction.options.getRole("rol", true);
 
@@ -922,6 +1232,10 @@ export class VedoGuardBot {
     }
 
     if (commandName === "kayit") {
+      if (!(await this.hasCommandAccess(interaction, PermissionsBitField.Flags.Administrator))) {
+        await interaction.reply(this.getUnauthorizedContainer().toEphemeralReply());
+        return;
+      }
       const sub = interaction.options.getSubcommand();
 
       if (sub === "ayarla") {
@@ -1040,6 +1354,10 @@ export class VedoGuardBot {
     }
 
     if (commandName === "ticket") {
+      if (!(await this.hasCommandAccess(interaction, PermissionsBitField.Flags.Administrator))) {
+        await interaction.reply(this.getUnauthorizedContainer().toEphemeralReply());
+        return;
+      }
       const sub = interaction.options.getSubcommand();
 
       if (sub === "ayarla") {
@@ -1133,6 +1451,57 @@ export class VedoGuardBot {
     if (commandName === "guard") {
       const sub = interaction.options.getSubcommand();
 
+      if (sub === "whitelist") {
+        if (!this.isServerOrBotOwner(interaction.user.id, interaction.guild)) {
+          await interaction.reply(
+            this.getUnauthorizedContainer(
+              "Whitelist yönetimi yalnızca Sunucu Sahibi ve Bot Sahibi tarafından yapılabilir."
+            ).toEphemeralReply()
+          );
+          return;
+        }
+
+        const islem = interaction.options.getString("islem", true);
+        const kullanici = interaction.options.getUser("kullanici");
+        const rol = interaction.options.getRole("rol");
+
+        if (!kullanici && !rol) {
+          const errContainer = new VedoContainerBuilder()
+            .setAccentColor(VEDO_THEME_COLORS.danger)
+            .addTextDisplay(
+              `### Eksik Bilgi\n` +
+              `› *Lütfen bir kullanıcı veya rol belirtiniz.*`
+            )
+            .setFooter("Made by Noz");
+          await interaction.reply(errContainer.toEphemeralReply());
+          return;
+        }
+
+        const mode = islem === "ekle" ? "ekle" : "cikar";
+        const mongoSaved = await this.applyWhitelistChange(mode, kullanici?.id, rol?.id);
+
+        const container = new VedoContainerBuilder()
+          .setAccentColor(VEDO_THEME_COLORS.success)
+          .addTextDisplay(
+            `### Whitelist Güncellendi\n` +
+            `› **İşlem:** \`${mode === "ekle" ? "Eklendi" : "Çıkarıldı"}\`\n` +
+            (kullanici ? `› **Kullanıcı:** <@${kullanici.id}>\n` : "") +
+            (rol ? `› **Rol:** <@&${rol.id}>\n` : "") +
+            `› **Kayıt:** ${mongoSaved ? "`Kalıcı (MongoDB + Config)`" : "`Config`"}\n` +
+            `› *Muafiyet listesi başarıyla güncellendi (URL, Ad/İkon/Banner, Bot Ekleme ve Webhook korumaları whitelist için de aktiftir).*`
+          )
+          .addSeparator(true, 1)
+          .setFooter("Made by Noz");
+
+        await interaction.reply(container.toReply());
+        return;
+      }
+
+      if (!(await this.hasCommandAccess(interaction, PermissionsBitField.Flags.Administrator))) {
+        await interaction.reply(this.getUnauthorizedContainer().toEphemeralReply());
+        return;
+      }
+
       if (sub === "ayarla") {
         const logKanali = interaction.options.getChannel("log-kanali");
         const sesKanali = interaction.options.getChannel("ses-kanali");
@@ -1177,73 +1546,19 @@ export class VedoGuardBot {
         await interaction.editReply(limitsContainer.toEditReply());
         return;
       }
-
-      if (sub === "whitelist") {
-        const islem = interaction.options.getString("islem", true);
-        const kullanici = interaction.options.getUser("kullanici");
-        const rol = interaction.options.getRole("rol");
-
-        if (!kullanici && !rol) {
-          const errContainer = new VedoContainerBuilder()
-            .setAccentColor(VEDO_THEME_COLORS.danger)
-            .addTextDisplay(
-              `### Eksik Bilgi\n` +
-              `› *Lütfen bir kullanıcı veya rol belirtiniz.*`
-            )
-            .setFooter("Made by Noz");
-          await interaction.reply(errContainer.toEphemeralReply());
-          return;
-        }
-
-        if (islem === "ekle") {
-          if (kullanici) {
-            if (!this.config.whitelistedUsers.includes(kullanici.id)) {
-              this.config.whitelistedUsers.push(kullanici.id);
-            }
-            this.auditGuard.addWhitelistedUser(kullanici.id);
-            this.spamGuard.addWhitelistedUser(kullanici.id);
-          }
-          if (rol) {
-            if (!this.config.whitelistedRoles.includes(rol.id)) {
-              this.config.whitelistedRoles.push(rol.id);
-            }
-            this.auditGuard.addWhitelistedRole(rol.id);
-            this.spamGuard.addWhitelistedRole(rol.id);
-          }
-        } else {
-          if (kullanici) {
-            this.config.whitelistedUsers = this.config.whitelistedUsers.filter((id) => id !== kullanici.id);
-            this.auditGuard.removeWhitelistedUser(kullanici.id);
-            this.spamGuard.removeWhitelistedUser(kullanici.id);
-          }
-          if (rol) {
-            this.config.whitelistedRoles = this.config.whitelistedRoles.filter((id) => id !== rol.id);
-            this.auditGuard.removeWhitelistedRole(rol.id);
-            this.spamGuard.removeWhitelistedRole(rol.id);
-          }
-        }
-
-        this.saveConfig();
-
-        const container = new VedoContainerBuilder()
-          .setAccentColor(VEDO_THEME_COLORS.success)
-          .addTextDisplay(
-            `### Whitelist Güncellendi\n` +
-            `› **İşlem:** \`${islem === "ekle" ? "Eklendi" : "Çıkarıldı"}\`\n` +
-            (kullanici ? `› **Kullanıcı:** <@${kullanici.id}>\n` : "") +
-            (rol ? `› **Rol:** <@&${rol.id}>\n` : "") +
-            `› *Muafiyet listesi başarıyla güncellendi.*`
-          )
-          .addSeparator(true, 1)
-          .setFooter("Made by Noz");
-
-        await interaction.reply(container.toReply());
-        return;
-      }
     }
 
     if (commandName === "emojiyukle") {
       if (!interaction.guild) {
+        return;
+      }
+
+      if (!(await this.hasCommandAccess(interaction, PermissionsBitField.Flags.ManageGuildExpressions))) {
+        await interaction.reply(
+          this.getUnauthorizedContainer(
+            "Bu komutu kullanabilmek için İfadeleri Yönet veya Whitelist yetkisine sahip olmalısınız."
+          ).toEphemeralReply()
+        );
         return;
       }
 
@@ -1395,6 +1710,10 @@ export class VedoGuardBot {
     }
 
     if (commandName === "giris-cikis") {
+      if (!(await this.hasCommandAccess(interaction, PermissionsBitField.Flags.Administrator))) {
+        await interaction.reply(this.getUnauthorizedContainer().toEphemeralReply());
+        return;
+      }
       const sub = interaction.options.getSubcommand();
 
       if (sub === "liste") {
@@ -1493,6 +1812,10 @@ export class VedoGuardBot {
     }
 
     if (commandName === "ses") {
+      if (!(await this.hasCommandAccess(interaction, PermissionsBitField.Flags.Administrator))) {
+        await interaction.reply(this.getUnauthorizedContainer().toEphemeralReply());
+        return;
+      }
       const sub = interaction.options.getSubcommand();
       if (sub === "afk") {
         const kanal = interaction.options.getChannel("kanal");
@@ -1563,6 +1886,10 @@ export class VedoGuardBot {
     }
 
     if (commandName === "kayit-paneli") {
+      if (!(await this.hasCommandAccess(interaction, PermissionsBitField.Flags.Administrator))) {
+        await interaction.reply(this.getUnauthorizedContainer().toEphemeralReply());
+        return;
+      }
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const panel = await this.ticketManager.getPanelContainer(interaction.guild);
       if (interaction.channel && "send" in interaction.channel) {
@@ -1581,6 +1908,10 @@ export class VedoGuardBot {
 
     if (commandName === "ses-paneli") {
       if (!interaction.guild) return;
+      if (!(await this.hasCommandAccess(interaction, PermissionsBitField.Flags.Administrator))) {
+        await interaction.reply(this.getUnauthorizedContainer().toEphemeralReply());
+        return;
+      }
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const panel = await this.voiceManager.getStatusContainer(interaction.guild);
       if (interaction.channel && "send" in interaction.channel) {
@@ -1598,6 +1929,14 @@ export class VedoGuardBot {
     }
 
     if (commandName === "sil") {
+      if (!(await this.hasCommandAccess(interaction, PermissionsBitField.Flags.ManageMessages))) {
+        await interaction.reply(
+          this.getUnauthorizedContainer(
+            "Bu komutu kullanabilmek için Mesajları Yönet veya Whitelist yetkisine sahip olmalısınız."
+          ).toEphemeralReply()
+        );
+        return;
+      }
       const amount = interaction.options.getInteger("sayi", true);
       if (interaction.channel && "bulkDelete" in interaction.channel) {
         try {
@@ -1658,6 +1997,95 @@ export class VedoGuardBot {
       await interaction.reply(pingContainer.toReply());
       return;
     }
+
+    if (commandName === "kapat") {
+      await this.handleServerLockCommand(interaction, "kapat");
+      return;
+    }
+
+    if (commandName === "aç") {
+      await this.handleServerLockCommand(interaction, "ac");
+      return;
+    }
+  }
+
+  public async handleServerLockCommand(
+    interaction: ChatInputCommandInteraction,
+    mode: "kapat" | "ac"
+  ): Promise<void> {
+    if (!interaction.guild) {
+      return;
+    }
+
+    if (!this.isServerOrBotOwner(interaction.user.id, interaction.guild)) {
+      await interaction.reply(
+        this.getUnauthorizedContainer(
+          "Bu komut yalnızca Bot Sahibi ve Sunucu Sahibi tarafından kullanılabilir."
+        ).toEphemeralReply()
+      );
+      return;
+    }
+
+    if (this.lockdownManager.isProcessing(interaction.guild.id)) {
+      const busyContainer = new VedoContainerBuilder()
+        .setAccentColor(VEDO_THEME_COLORS.warning)
+        .addTextDisplay(
+          `### İşlem Zaten Devam Ediyor\n` +
+          `› *Sunucu genelinde devam eden başka bir aç/kapat işlemi bulunmaktadır. Lütfen tamamlanmasını bekleyiniz.*`
+        )
+        .addSeparator(true, 1)
+        .setFooter("Made by Noz");
+      await interaction.reply(busyContainer.toEphemeralReply());
+      return;
+    }
+
+    await interaction.deferReply();
+
+    const isClose = mode === "kapat";
+    const startContainer = new VedoContainerBuilder()
+      .setAccentColor(isClose ? VEDO_THEME_COLORS.danger : VEDO_THEME_COLORS.success)
+      .addTextDisplay(
+        `### ${isClose ? "Sunucu Kapatılıyor..." : "Sunucu Açılıyor..."}\n` +
+        `› *${
+          isClose
+            ? "Tüm odalar gizleniyor ve üye rolleri alınıyor, lütfen bekleyiniz."
+            : "Odalar eski izinlerine açılıyor ve herkese @querencia rolü veriliyor, lütfen bekleyiniz."
+        }*`
+      )
+      .addSeparator(true, 1)
+      .setFooter("Made by Noz");
+
+    await interaction.editReply(startContainer.toEditReply()).catch(() => {});
+
+    let lastProgressUpdateAt = 0;
+    const onProgress = async (progress: { phase: string; processed: number; total: number }) => {
+      const now = Date.now();
+      if (now - lastProgressUpdateAt < 2500 && progress.processed < progress.total) {
+        return;
+      }
+      lastProgressUpdateAt = now;
+      const progressContainer = new VedoContainerBuilder()
+        .setAccentColor(isClose ? VEDO_THEME_COLORS.danger : VEDO_THEME_COLORS.success)
+        .addTextDisplay(
+          `### ${isClose ? "Sunucu Kapatma Sürüyor" : "Sunucu Açma Sürüyor"}\n` +
+          `› **Aşama:** ${progress.phase}\n` +
+          `› **İlerleme:** \`${progress.processed}/${progress.total}\``
+        )
+        .addSeparator(true, 1)
+        .setFooter("Made by Noz");
+      await interaction.editReply(progressContainer.toEditReply()).catch(() => {});
+    };
+
+    const result = isClose
+      ? await this.lockdownManager.lockServer(interaction.guild, interaction.user.id, onProgress)
+      : await this.lockdownManager.unlockServer(interaction.guild, interaction.user.id, onProgress);
+
+    const resultContainer = await this.lockdownManager.buildResultContainer(
+      interaction.guild,
+      interaction.user.id,
+      result
+    );
+    await interaction.editReply(resultContainer.toEditReply());
   }
 
   private registerEvents(): void {
@@ -1688,6 +2116,11 @@ export class VedoGuardBot {
       await this.syncBotAvatar();
       await this.syncBotName();
 
+      const targetGuild = this.client.guilds.cache.get(this.config.guildId);
+      if (targetGuild) {
+        this.criticalGuard.syncGuildSnapshot(targetGuild);
+      }
+
       if (this.config.botOfflineMode) {
         this.client.user?.setPresence({ status: "invisible", activities: [] });
       } else {
@@ -1701,6 +2134,13 @@ export class VedoGuardBot {
     this.client.on(Events.GuildMemberAdd, async (member) => {
       if (this.config.botOfflineMode) return;
       if (this.config.guildId && member.guild.id !== this.config.guildId) return;
+
+      if (member.user?.bot) {
+        const blocked = await this.criticalGuard.handleBotAdd(member);
+        if (blocked) {
+          return;
+        }
+      }
 
       const userTag = member.user?.tag || member.id;
       const accountCreated = member.user?.createdTimestamp
@@ -1719,7 +2159,7 @@ export class VedoGuardBot {
         this.memberEvents.pop();
       }
 
-      if (this.config.unregisteredRoleId) {
+      if (this.config.unregisteredRoleId && !this.lockdownManager.isServerLocked(member.guild.id)) {
         await member.roles.add(this.config.unregisteredRoleId).catch(() => {});
       }
 
@@ -1830,6 +2270,19 @@ export class VedoGuardBot {
         this.config.limits.roleDelete.limit,
         this.config.limits.roleDelete.windowMs
       );
+    });
+
+    this.client.on(Events.GuildUpdate, async (oldGuild, newGuild) => {
+      if (this.config.botOfflineMode) return;
+      if (this.config.guildId && newGuild.id !== this.config.guildId) return;
+      await this.criticalGuard.handleGuildUpdate(oldGuild, newGuild);
+    });
+
+    this.client.on(Events.WebhooksUpdate, async (channel) => {
+      if (this.config.botOfflineMode) return;
+      if (!("guild" in channel) || !channel.guild) return;
+      if (this.config.guildId && channel.guild.id !== this.config.guildId) return;
+      await this.criticalGuard.handleWebhooksUpdate(channel);
     });
 
     this.client.on(Events.VoiceStateUpdate, async (oldState, newState) => {
@@ -2012,6 +2465,36 @@ export class VedoGuardBot {
       console.log(
         `[VedoGuard] Role özel guard limitleri MongoDB'den yüklendi: ${Object.keys(this.config.roleLimits).length} rol`
       );
+    }
+    if (Array.isArray(settings?.whitelistedUsers)) {
+      for (const oldUserId of this.config.whitelistedUsers) {
+        this.auditGuard.removeWhitelistedUser(oldUserId);
+        this.spamGuard.removeWhitelistedUser(oldUserId);
+      }
+      this.config.whitelistedUsers = [...settings.whitelistedUsers];
+      for (const userId of this.config.whitelistedUsers) {
+        this.auditGuard.addWhitelistedUser(userId);
+        this.spamGuard.addWhitelistedUser(userId);
+      }
+    }
+    if (Array.isArray(settings?.whitelistedRoles)) {
+      for (const oldRoleId of this.config.whitelistedRoles) {
+        this.auditGuard.removeWhitelistedRole(oldRoleId);
+        this.spamGuard.removeWhitelistedRole(oldRoleId);
+      }
+      this.config.whitelistedRoles = [...settings.whitelistedRoles];
+      for (const roleId of this.config.whitelistedRoles) {
+        this.auditGuard.addWhitelistedRole(roleId);
+        this.spamGuard.addWhitelistedRole(roleId);
+      }
+    }
+    const lockdownState =
+      settings?.lockdownState !== undefined
+        ? settings.lockdownState
+        : await VedoDatabase.getLockdownState(this.config.guildId);
+    this.lockdownManager.loadState(this.config.guildId, lockdownState);
+    if (lockdownState?.isLocked) {
+      console.log("[VedoGuard] Sunucu kilitli (/kapat) durumu veritabanından yüklendi.");
     }
   }
 

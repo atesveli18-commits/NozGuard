@@ -27,6 +27,7 @@ describe("VedoTicketManager Mulakat Role Management Unit Tests", () => {
     categoryExists?: boolean;
     channelsCreateMock?: jest.Mock;
     ticketSendMock?: jest.Mock;
+    fieldsOverrides?: Record<string, string>;
   }) {
     const client = new Client({ intents: [GatewayIntentBits.Guilds] });
     createdClients.push(client);
@@ -78,11 +79,12 @@ describe("VedoTicketManager Mulakat Role Management Unit Tests", () => {
     };
 
     const fieldsMap: Record<string, string> = {
-      vedo_ticket_field_name: "Ali",
-      vedo_ticket_field_age: "22",
+      vedo_ticket_field_name_age: "Ali / 22",
       vedo_ticket_field_hours: "Evet",
       vedo_ticket_field_strike: "Kabul Ediyorum",
-      vedo_ticket_field_kda: "2.4"
+      vedo_ticket_field_kda: "2.4",
+      vedo_ticket_field_bio: "3 yıldır FiveM oynuyorum, ekip disiplinine önem veririm.",
+      ...(options.fieldsOverrides || {})
     };
 
     const mockInteraction: any = {
@@ -161,8 +163,43 @@ describe("VedoTicketManager Mulakat Role Management Unit Tests", () => {
     expect(mediaGallery).toBeDefined();
     expect(serialized).toContain("Verilecek Rol:");
     expect(serialized).toContain("Alınacak Rol:");
+    expect(serialized).toContain("Biyografi");
+    expect(serialized).toContain("Kill POV");
     expect(serialized).toContain("<@&300000000000000001>");
     expect(serialized).toContain("<@&300000000000000002>");
+  });
+
+  it("should render modal with 5 fields including combined OOC İsim & Yaş and mandatory Biyografi", async () => {
+    const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+    createdClients.push(client);
+
+    const manager = new VedoTicketManager(client, {});
+    const showModalMock = jest.fn().mockResolvedValue(undefined);
+    const buttonInteraction: any = {
+      replied: false,
+      deferred: false,
+      showModal: showModalMock
+    };
+
+    await manager.showApplicationModal(buttonInteraction);
+
+    expect(showModalMock).toHaveBeenCalledTimes(1);
+    const modalJson = showModalMock.mock.calls[0][0].toJSON();
+    expect(modalJson.custom_id).toBe("vedo_ticket_modal_submit");
+    expect(modalJson.components).toHaveLength(5);
+
+    const fieldIds = modalJson.components.map((row: any) => row.components[0].custom_id);
+    expect(fieldIds).toEqual([
+      "vedo_ticket_field_name_age",
+      "vedo_ticket_field_hours",
+      "vedo_ticket_field_strike",
+      "vedo_ticket_field_kda",
+      "vedo_ticket_field_bio"
+    ]);
+
+    const bioComponent = modalJson.components[4].components[0];
+    expect(bioComponent.required).toBe(true);
+    expect(bioComponent.max_length).toBe(1000);
   });
 
   it("should handle non-ASCII username, bot AttachFiles overwrite, and Components V2 confirmation on modal submit", async () => {
@@ -199,6 +236,15 @@ describe("VedoTicketManager Mulakat Role Management Unit Tests", () => {
     expect(ticketPayload.flags).toContain(MessageFlags.IsComponentsV2);
     expect(ticketPayload.content).toBeUndefined();
     expect(ticketPayload.embeds).toBeUndefined();
+    const ticketJson = JSON.stringify(ticketPayload.components.map((c: any) => c.toJSON()));
+    expect(ticketJson).toContain("Biyografi (Zorunlu)");
+    expect(ticketJson).toContain("3 yıldır FiveM oynuyorum");
+    expect(ticketJson).toContain("Kill POV Videosu");
+
+    const userOverwrite = createArgs.permissionOverwrites.find(
+      (ow: any) => ow.id === "791914260564672512"
+    );
+    expect(userOverwrite.allow).toContain(PermissionsBitField.Flags.EmbedLinks);
 
     expect(rawInteraction.editReply).toHaveBeenCalledTimes(1);
     const replyPayload = rawInteraction.editReply.mock.calls[0][0];
@@ -270,6 +316,121 @@ describe("VedoTicketManager Mulakat Role Management Unit Tests", () => {
       expect(serialized).toContain("yetkisi eksik");
     } finally {
       errSpy.mockRestore();
+    }
+  });
+
+  it("should reject whitespace-only biography without creating a ticket channel", async () => {
+    const { manager, mockInteraction, rawInteraction, channelsCreate } = createModalTestContext({
+      fieldsOverrides: { vedo_ticket_field_bio: "    " }
+    });
+
+    await manager.handleModalSubmit(mockInteraction);
+
+    expect(channelsCreate).not.toHaveBeenCalled();
+    expect(rawInteraction.editReply).toHaveBeenCalledTimes(1);
+    const replyJson = JSON.stringify(
+      rawInteraction.editReply.mock.calls[0][0].components.map((c: any) => c.toJSON())
+    );
+    expect(replyJson).toContain("Biyografi alanı boş bırakılamaz");
+  });
+
+  it("should send UI V2 DM on ticket approve and reject, and handle closed DMs gracefully", async () => {
+    const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+    createdClients.push(client);
+
+    const manager = new VedoTicketManager(client, {
+      staffRoleId: "staff_1",
+      registeredRoleId: "reg_1",
+      unregisteredRoleId: "unreg_1"
+    });
+
+    const userSendMock = jest.fn().mockResolvedValue({});
+    const targetRolesCache = new Map<string, any>([["unreg_1", { id: "unreg_1" }]]);
+    const targetRolesRemove = jest.fn().mockResolvedValue(undefined);
+    const targetRolesAdd = jest.fn().mockResolvedValue(undefined);
+
+    const targetMember: any = {
+      id: "cand_1",
+      user: { id: "cand_1", send: userSendMock },
+      roles: {
+        cache: targetRolesCache,
+        remove: targetRolesRemove,
+        add: targetRolesAdd
+      }
+    };
+
+    const staffMember: any = {
+      id: "staff_user_1",
+      roles: { cache: new Map([["staff_1", { id: "staff_1" }]]) },
+      permissions: new PermissionsBitField([PermissionsBitField.Flags.Administrator])
+    };
+
+    const mockGuild: any = {
+      id: "guild_1",
+      name: "Querencia Test",
+      ownerId: "owner_1",
+      members: {
+        fetch: jest.fn().mockImplementation(async (uid: string) => {
+          if (uid === "cand_1") return targetMember;
+          return staffMember;
+        })
+      }
+    };
+
+    const editReplyMock = jest.fn().mockResolvedValue({});
+    const approveInteraction: any = {
+      customId: "vedo_ticket_approve_cand_1",
+      guild: mockGuild,
+      member: staffMember,
+      user: { id: "staff_user_1" },
+      replied: false,
+      deferred: false,
+      deferReply: jest.fn().mockImplementation(async () => {
+        approveInteraction.deferred = true;
+      }),
+      editReply: editReplyMock,
+      followUp: jest.fn().mockResolvedValue({})
+    };
+
+    await manager.handleButtonInteraction(approveInteraction);
+
+    expect(targetRolesRemove).toHaveBeenCalledWith("unreg_1");
+    expect(targetRolesAdd).toHaveBeenCalledWith("reg_1");
+    expect(userSendMock).toHaveBeenCalledTimes(1);
+    const approveDmPayload = userSendMock.mock.calls[0][0];
+    expect(approveDmPayload.flags).toContain(MessageFlags.IsComponentsV2);
+    expect(approveDmPayload.embeds).toBeUndefined();
+    expect(JSON.stringify(approveDmPayload.components[0].toJSON())).toContain("Kabul Edildi");
+    expect(JSON.stringify(editReplyMock.mock.calls[0][0].components[0].toJSON())).toContain("Gönderildi");
+
+    userSendMock.mockRejectedValueOnce({ code: 50007, message: "Cannot send messages to this user" });
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const rejectEditMock = jest.fn().mockResolvedValue({});
+      const rejectInteraction: any = {
+        customId: "vedo_ticket_reject_cand_1",
+        guild: mockGuild,
+        member: staffMember,
+        user: { id: "staff_user_1" },
+        replied: false,
+        deferred: false,
+        deferReply: jest.fn().mockImplementation(async () => {
+          rejectInteraction.deferred = true;
+        }),
+        editReply: rejectEditMock,
+        followUp: jest.fn().mockResolvedValue({})
+      };
+
+      await manager.handleButtonInteraction(rejectInteraction);
+
+      expect(userSendMock).toHaveBeenCalledTimes(2);
+      const rejectDmPayload = userSendMock.mock.calls[1][0];
+      expect(rejectDmPayload.flags).toContain(MessageFlags.IsComponentsV2);
+      expect(rejectDmPayload.embeds).toBeUndefined();
+      expect(JSON.stringify(rejectDmPayload.components[0].toJSON())).toContain("Reddedildi");
+      expect(JSON.stringify(rejectEditMock.mock.calls[0][0].components[0].toJSON())).toContain("İletilemedi (DM Kapalı)");
+    } finally {
+      warnSpy.mockRestore();
     }
   });
 });
